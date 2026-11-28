@@ -6,7 +6,6 @@
   */
 
 #include "emm42_ctrl.h"
-#include "oled_ssd1306.h"
 #include "tim.h"
 #include "usart.h"
 #include <ctype.h>
@@ -20,6 +19,8 @@
 #define CMD_ERROR_REPLY             0x00U
 #define CMD_CLEAR_POS               0x0AU
 #define CMD_CLEAR_STALL             0x0EU
+#define CMD_READ_VBUS               0x24U
+#define CMD_READ_CPHA               0x27U
 #define CMD_READ_POS                0x36U
 #define CMD_READ_FLAGS              0x3AU
 #define CMD_READ_CONFIG             0x42U
@@ -178,6 +179,7 @@ typedef struct
     uint8_t             frame_len;
     uint8_t             expected_len;
     uint32_t            last_rx_tick;
+    uint32_t            last_rx_ok_ms;
     LastAction_t        last_action;
     uint8_t             last_acc;
     uint32_t            last_pulses;
@@ -227,16 +229,6 @@ static const Vec2f_t s_verts_star[5] = {
     {  0.558f, -0.769f }
 };
 
-static const char *const s_demo_item_names[DEMO_SHAPE_COUNT] = {
-    "1.圆形  (2圈内)",
-    "2.三角形(2圈内)",
-    "3.梯形  (2圈内)",
-    "4.正方形(2圈内)",
-    "5.菱形  (2圈内)",
-    "6.八字形(2圈内)",
-    "7.五角星(2圈内)"
-};
-
 /* ======================== 全局与静态状态变量 ======================== */
 
 volatile uint32_t g_key_press_cnt[6] = { 0U, 0U, 0U, 0U, 0U, 0U };
@@ -269,12 +261,9 @@ static volatile uint8_t s_limit_y_cnt       = 0U;
 static volatile uint8_t s_limit_y_triggered = 1U;
 static uint8_t          s_last_ui_limit_y   = 0xFFU;
 
-/* 菜单与校准状态 */
-static UiMenu_t       s_cur_menu                 = UI_MENU_COORD;
-static uint8_t        s_home_cursor              = 0U;   /* 0=X左限位校准, 1=Y前限位校准, 2=XY双轴连校 */
-static uint8_t        s_home_top_idx             = 0U;   /* 菜单2 双行滚动窗口顶部索引 */
+/* 校准与演示状态 */
 static HomingState_t  s_homing_state             = HOMING_IDLE;
-static uint8_t        s_is_boot_homing           = 0U;   /* 1=上电自动校准流程中，完成后自动切回默认菜单1 */
+static uint8_t        s_is_boot_homing           = 0U;   /* 1=上电自动校准流程中 */
 static uint8_t        s_boot_online_mask         = 0U;   /* 上电启动校准瞬间的双电机在线掩码，兼容后开24V电源 */
 static uint32_t       s_boot_force_start_ms      = 0U;
 static uint32_t       s_boot_last_probe_ms       = 0U;
@@ -284,9 +273,7 @@ static uint32_t       s_homing_wait_ms           = 0U;
 static uint8_t        s_x_homed_ok               = 0U;
 static uint8_t        s_y_homed_ok               = 0U;
 static uint8_t        s_origin_valid             = 0U;
-static const char    *s_home_done_msg            = "校准完成!已置00";
 static DemoShape_t    s_demo_cursor              = DEMO_SHAPE_CIRCLE;
-static uint8_t        s_demo_top_idx             = 0U;   /* 菜单3 双行滚动窗口顶部索引 */
 static uint32_t       s_neg_x_jog_guard_until_ms = 0U;
 static uint32_t       s_pos_y_jog_guard_until_ms = 0U;
 static uint32_t       s_pos_x_jog_guard_until_ms = 0U;
@@ -319,13 +306,12 @@ static int32_t        s_last_disp_y_mm10          = 0;
 static float          s_demo_origin_x_mm          = 0.0f;
 static float          s_demo_origin_y_mm          = 0.0f;
 
-/* OLED 刷新与临时提示条 */
-static uint8_t        s_ui_dirty                  = 1U;
+/* 电机配置重试与实时电压/相电流/状态标志轮询计时 */
+static uint8_t        s_ui_dirty                  = 0U;
 static uint8_t        s_pos_ui_dirty              = 0U;
-static uint32_t       s_last_coord_ui_tick        = 0U;
 static uint32_t       s_last_cfg_retry_tick       = 0U;
-static const char    *s_ui_toast                  = NULL;
-static uint32_t       s_ui_toast_expire_ms        = 0U;
+static uint32_t       s_last_elec_poll_ms         = 0U;
+static uint8_t        s_elec_poll_slot            = 0U;
 
 /* 上电静默失能守护计时 */
 static uint32_t s_last_guard_tick     = 0U;
@@ -383,7 +369,7 @@ static volatile uint8_t  s_esp_rx_rearm           = 0U;
 static char              s_esp_line_buf[ESP_LINE_MAX_LEN];
 static uint16_t          s_esp_line_len           = 0U;
 static uint32_t          s_esp_last_rx_byte_ms    = 0U;
-static char              s_esp_tx_buf[240];
+static char              s_esp_tx_buf[288];
 static uint32_t          s_last_esp_telem_tick    = 0U;
 static volatile uint8_t  s_esp_telem_urgent       = 1U;
 
@@ -418,13 +404,18 @@ static CoordHoldDir_t CoordHold_NearestOctant(float ux, float uy)
     return k_oct[idx];
 }
 
-static void UI_UpdateDisplay(void);
-
-static void UI_SetToast(const char *msg)
+static inline void UI_UpdateDisplay(void)
 {
-    s_ui_toast           = msg;
-    s_ui_toast_expire_ms = HAL_GetTick() + UI_TOAST_DURATION_MS;
-    s_ui_dirty           = 1U;
+    (void)s_ui_dirty;
+    (void)s_pos_ui_dirty;
+    (void)s_last_ui_limit_x;
+    (void)s_last_ui_limit_y;
+}
+
+static inline void UI_SetToast(const char *msg)
+{
+    (void)msg;
+    s_esp_telem_urgent = 1U;
 }
 
 static inline uint8_t Motor_MapHwDir(const MotorCtx_t *ctx, uint8_t logical_dir)
@@ -630,6 +621,9 @@ static uint8_t Motor_ExpectedRespLen(uint8_t code)
         return CONFIG_RESP_LEN;
     case CMD_READ_POS:
         return POS_RESP_LEN;
+    case CMD_READ_VBUS:
+    case CMD_READ_CPHA:
+        return 5U;
     case CMD_ERROR_REPLY:
     case CMD_CLEAR_POS:
     case CMD_CLEAR_STALL:
@@ -653,10 +647,7 @@ static void CoreXY_NotifyCoordChanged(void)
     {
         s_last_disp_x_mm10 = disp_x10;
         s_last_disp_y_mm10 = disp_y10;
-        if (s_cur_menu == UI_MENU_COORD)
-        {
-            s_pos_ui_dirty = 1U;
-        }
+        s_pos_ui_dirty     = 1U;
     }
 }
 
@@ -979,6 +970,7 @@ static void Motor_ProcessRx(MotorId_t id)
         if (ctx->frame_buf[ctx->expected_len - 1U] == MOTOR_CHECKSUM_FIXED)
         {
             ctx->state.online   = 1U;
+            ctx->last_rx_ok_ms  = now;
             ctx->state.last_cmd = ctx->frame_buf[1];
             ctx->state.rx_frames++;
 
@@ -998,14 +990,26 @@ static void Motor_ProcessRx(MotorId_t id)
             {
                 ctx->state.pos_valid = 1U;
             }
+            else if (ctx->frame_buf[1] == CMD_READ_VBUS)
+            {
+                ctx->state.vbus_mv = (uint16_t)(((uint16_t)ctx->frame_buf[2] << 8) | ctx->frame_buf[3]);
+            }
+            else if (ctx->frame_buf[1] == CMD_READ_CPHA)
+            {
+                ctx->state.cpha_ma = (uint16_t)(((uint16_t)ctx->frame_buf[2] << 8) | ctx->frame_buf[3]);
+            }
             else
             {
                 ctx->state.last_status = ctx->frame_buf[2];
 
                 if (ctx->frame_buf[1] == CMD_READ_FLAGS)
                 {
-                    ctx->state.hw_enabled_flag  = (ctx->frame_buf[2] & 0x01U) ? 1U : 0U;
-                    ctx->state.in_position_flag = (ctx->frame_buf[2] & 0x02U) ? 1U : 0U;
+                    uint8_t flg = ctx->frame_buf[2];
+                    ctx->state.status_flags     = flg;
+                    ctx->state.hw_enabled_flag  = (flg & 0x01U) ? 1U : 0U;
+                    ctx->state.in_position_flag = (flg & 0x02U) ? 1U : 0U;
+                    ctx->state.stall_flag       = (flg & 0x04U) ? 1U : 0U;
+                    ctx->state.stall_prot_flag  = (flg & 0x08U) ? 1U : 0U;
                 }
                 else if ((ctx->frame_buf[1] == CMD_POS_CTRL) && (ctx->frame_buf[2] == STATUS_IN_POS))
                 {
@@ -1015,7 +1019,8 @@ static void Motor_ProcessRx(MotorId_t id)
 #if (EMM42_AUTO_ADAPT_PROTOCOL != 0U)
                 if ((ctx->frame_buf[1] == CMD_ERROR_REPLY) &&
                     (ctx->frame_buf[2] == STATUS_BAD_FORMAT) &&
-                    (ctx->protocol_adapted == 0U))
+                    (ctx->protocol_adapted == 0U) &&
+                    ((ctx->last_action == ACT_VEL) || (ctx->last_action == ACT_POS)))
                 {
                     ctx->protocol_adapted = 1U;
                     ctx->state.protocol = (ctx->state.protocol == EMM42_PROTO_EMM_V5)
@@ -1428,371 +1433,11 @@ static void Demo_Update(void)
     }
 }
 
-/* ======================== OLED 四级菜单渲染 ======================== */
+/* ======================== 限位精校启动控制 ======================== */
 
 static uint8_t Homing_IsBusy(void)
 {
     return ((s_homing_state != HOMING_IDLE) && (s_homing_state != HOMING_DONE)) ? 1U : 0U;
-}
-
-static void FormatCoordMmRow(char *buf, size_t buf_sz, char axis, float mm)
-{
-    int32_t mm10 = RoundToInt32(mm * 10.0f);
-    char num_str[16];
-
-    if (mm10 < 0)
-    {
-        int32_t a = -mm10;
-        (void)snprintf(num_str, sizeof(num_str), "-%ld.%ld", (long)(a / 10), (long)(a % 10));
-    }
-    else
-    {
-        (void)snprintf(num_str, sizeof(num_str), "%ld.%ld", (long)(mm10 / 10), (long)(mm10 % 10));
-    }
-
-    (void)snprintf(buf, buf_sz, "%c:%8s mm", axis, num_str);
-}
-
-static const char *Home_GetItemLabel(uint8_t idx)
-{
-    switch (idx)
-    {
-    case 0U:
-        return (s_x_homed_ok != 0U) ? "1.X左限位[已完]" : "1.X左限位校准";
-    case 1U:
-        return (s_y_homed_ok != 0U) ? "2.Y前限位[已完]" : "2.Y前限位校准";
-    default:
-        return ((s_x_homed_ok != 0U) && (s_y_homed_ok != 0U)) ? "3.XY连校 [已完]" : "3.XY双轴连校";
-    }
-}
-
-static void UI_UpdateDisplay(void)
-{
-    uint32_t now = HAL_GetTick();
-
-    /* 检查临时提示是否到期 */
-    if ((s_ui_toast != NULL) && ((int32_t)(now - s_ui_toast_expire_ms) >= 0))
-    {
-        s_ui_toast = NULL;
-        s_ui_dirty = 1U;
-    }
-
-    /* 检查 X / Y 限位开关状态变化触发界面实时刷新 */
-    uint8_t cur_lim_x = s_limit_x_triggered;
-    uint8_t cur_lim_y = s_limit_y_triggered;
-    if ((cur_lim_x != s_last_ui_limit_x) || (cur_lim_y != s_last_ui_limit_y))
-    {
-        s_last_ui_limit_x = cur_lim_x;
-        s_last_ui_limit_y = cur_lim_y;
-        s_ui_dirty        = 1U;
-    }
-
-    /* 菜单 1 坐标页：长按移动期间按 60ms 节流刷新坐标；距离零点 <1.5mm 慢触瞬间暂缓刷 I2C，确保零延迟捕捉限位 */
-    if ((s_cur_menu == UI_MENU_COORD) && (s_pos_ui_dirty != 0U))
-    {
-        uint8_t near_touch_guard = ((s_coord_hold_dir != COORD_HOLD_NONE) &&
-                                    (((s_hold_ux < -0.05f) && (s_x_homed_ok != 0U) && (s_cur_x_mm < 1.5f) && (s_cur_x_mm > -1.0f)) ||
-                                     ((s_hold_uy < -0.05f) && (s_y_homed_ok != 0U) && (s_cur_y_mm < 1.5f) && (s_cur_y_mm > -1.0f)))) ? 1U : 0U;
-        if ((s_coord_hold_dir == COORD_HOLD_NONE) && (s_goto.active == 0U))
-        {
-            s_pos_ui_dirty = 0U;
-            s_ui_dirty     = 1U;
-        }
-        else if ((near_touch_guard == 0U) && ((now - s_last_coord_ui_tick) >= COORD_UI_REFRESH_MS))
-        {
-            s_pos_ui_dirty = 0U;
-            s_ui_dirty     = 1U;
-        }
-    }
-
-    /* 正在 50Hz 流式画图期间若无状态变更，不刷 I2C，确保轨迹插补零抖动 */
-    if (s_ui_dirty == 0U)
-    {
-        if ((s_demo.state == DEMO_IDLE) &&
-            (s_goto.active == 0U) &&
-            (Homing_IsBusy() == 0U) &&
-            (s_coord_hold_dir == COORD_HOLD_NONE) &&
-            (OLED_IsOnline() == 0U))
-        {
-            OLED_Refresh(); /* 若屏幕热插拔刚接上，后台自动探测恢复显示 */
-        }
-        return;
-    }
-    s_ui_dirty           = 0U;
-    s_last_coord_ui_tick = now;
-
-    uint8_t locked = ((s_all_enabled != 0U) ||
-                      (s_motors[MOTOR_1].state.enabled != 0U) ||
-                      (s_motors[MOTOR_2].state.enabled != 0U)) ? 1U : 0U;
-
-    if (s_cur_menu == UI_MENU_COORD)
-    {
-        OLED_DrawRow(0U, (locked != 0U) ? "1/3坐标   [锁轴]" : "1/3坐标   [松轴]", 1U);
-
-        char row1[32];
-        char row2[32];
-        FormatCoordMmRow(row1, sizeof(row1), 'X', s_cur_x_mm);
-        FormatCoordMmRow(row2, sizeof(row2), 'Y', s_cur_y_mm);
-
-        OLED_DrawRow(1U, row1, 0U);
-        OLED_DrawRow(2U, row2, 0U);
-
-        if (s_goto.active != 0U)
-        {
-            OLED_DrawRow(3U, "定位移动.. K4停", 0U);
-        }
-        else if (s_coord_hold_dir != COORD_HOLD_NONE)
-        {
-            CoordHoldDir_t disp_dir = (s_coord_hold_dir == COORD_HOLD_VEC)
-                                          ? CoordHold_NearestOctant(s_hold_ux, s_hold_uy)
-                                          : s_coord_hold_dir;
-            if (disp_dir == COORD_HOLD_UP)         OLED_DrawRow(3U, "上移中.. 松手停", 0U);
-            else if (disp_dir == COORD_HOLD_DOWN)  OLED_DrawRow(3U, "下移中.. 松手停", 0U);
-            else if (disp_dir == COORD_HOLD_LEFT)  OLED_DrawRow(3U, "左移中.. 松手停", 0U);
-            else if (disp_dir == COORD_HOLD_RIGHT) OLED_DrawRow(3U, "右移中.. 松手停", 0U);
-            else if (disp_dir == COORD_HOLD_UL)    OLED_DrawRow(3U, "左上移.. 松手停", 0U);
-            else if (disp_dir == COORD_HOLD_UR)    OLED_DrawRow(3U, "右上移.. 松手停", 0U);
-            else if (disp_dir == COORD_HOLD_DL)    OLED_DrawRow(3U, "左下移.. 松手停", 0U);
-            else if (disp_dir == COORD_HOLD_DR)    OLED_DrawRow(3U, "右下移.. 松手停", 0U);
-            else                                   OLED_DrawRow(3U, "双轴移.. 松手停", 0U);
-        }
-        else if (s_ui_toast != NULL)
-        {
-            OLED_DrawRow(3U, s_ui_toast, 0U);
-        }
-        else
-        {
-            OLED_DrawRow(3U, (s_origin_valid != 0U) ? "长按移动[已回0]" : "长按移动[未回0]", 0U);
-        }
-    }
-    else if (s_cur_menu == UI_MENU_HOME)
-    {
-        OLED_DrawRow(0U, (locked != 0U) ? "2/3校准   [锁轴]" : "2/3校准   [松轴]", 1U);
-
-        /* 保持光标始终位于 2 行可见滚动窗口内 */
-        if (s_home_cursor < s_home_top_idx)
-        {
-            s_home_top_idx = s_home_cursor;
-        }
-        else if (s_home_cursor > (uint8_t)(s_home_top_idx + 1U))
-        {
-            s_home_top_idx = (uint8_t)(s_home_cursor - 1U);
-        }
-
-        uint8_t idx_a = s_home_top_idx;
-        uint8_t idx_b = (uint8_t)((s_home_top_idx + 1U) % HOME_ITEM_COUNT);
-
-        char row1[32];
-        char row2[32];
-        (void)snprintf(row1, sizeof(row1), "%c%s",
-                       (s_home_cursor == idx_a) ? '>' : ' ',
-                       Home_GetItemLabel(idx_a));
-        (void)snprintf(row2, sizeof(row2), "%c%s",
-                       (s_home_cursor == idx_b) ? '>' : ' ',
-                       Home_GetItemLabel(idx_b));
-
-        OLED_DrawRow(1U, row1, 0U);
-        OLED_DrawRow(2U, row2, 0U);
-
-        if (s_homing_state == HOMING_BOOT_WAIT)
-        {
-            OLED_DrawRow(3U, "上电准备.. K4停", 0U);
-        }
-        else if (s_homing_state == HOMING_X_FAST)
-        {
-            OLED_DrawRow(3U, "左移找X.. K4中止", 0U);
-        }
-        else if ((s_homing_state == HOMING_X_BACKOFF_START) || (s_homing_state == HOMING_X_BACKOFF_WAIT))
-        {
-            OLED_DrawRow(3U, "右退释X.. K4中止", 0U);
-        }
-        else if ((s_homing_state == HOMING_X_SLOW) || (s_homing_state == HOMING_SETTLE_X_DONE))
-        {
-            OLED_DrawRow(3U, "慢触X零点 K4停", 0U);
-        }
-        else if ((s_homing_state == HOMING_Y_FAST) || (s_homing_state == HOMING_XY_WAIT_Y))
-        {
-            OLED_DrawRow(3U, "前移找Y.. K4中止", 0U);
-        }
-        else if ((s_homing_state == HOMING_Y_BACKOFF_START) || (s_homing_state == HOMING_Y_BACKOFF_WAIT))
-        {
-            OLED_DrawRow(3U, "下退释Y.. K4中止", 0U);
-        }
-        else if ((s_homing_state == HOMING_Y_SLOW) ||
-                 (s_homing_state == HOMING_SETTLE_Y_DONE) ||
-                 (s_homing_state == HOMING_SETTLE_XY_DONE))
-        {
-            OLED_DrawRow(3U, "慢触Y零点 K4停", 0U);
-        }
-        else if (s_ui_toast != NULL)
-        {
-            OLED_DrawRow(3U, s_ui_toast, 0U);
-        }
-        else if (s_homing_state == HOMING_DONE)
-        {
-            OLED_DrawRow(3U, s_home_done_msg, 0U);
-        }
-        else
-        {
-            char row3[32];
-            (void)snprintf(row3, sizeof(row3), "X:%s Y:%s K4开始",
-                           (cur_lim_x != 0U) ? "撞" : "正",
-                           (cur_lim_y != 0U) ? "撞" : "正");
-            OLED_DrawRow(3U, row3, 0U);
-        }
-    }
-    else /* UI_MENU_DEMO：菜单 3 多图形轨迹演示 */
-    {
-        OLED_DrawRow(0U, (locked != 0U) ? "3/3演示   [锁轴]" : "3/3演示   [松轴]", 1U);
-
-        /* 保持光标始终位于 2 行可见滚动窗口内 */
-        if ((uint8_t)s_demo_cursor < s_demo_top_idx)
-        {
-            s_demo_top_idx = (uint8_t)s_demo_cursor;
-        }
-        else if ((uint8_t)s_demo_cursor > (uint8_t)(s_demo_top_idx + 1U))
-        {
-            s_demo_top_idx = (uint8_t)((uint8_t)s_demo_cursor - 1U);
-        }
-
-        uint8_t idx_a = s_demo_top_idx;
-        uint8_t idx_b = (uint8_t)((s_demo_top_idx + 1U) % (uint8_t)DEMO_SHAPE_COUNT);
-
-        char row1[32];
-        char row2[32];
-        (void)snprintf(row1, sizeof(row1), "%c%s",
-                       ((uint8_t)s_demo_cursor == idx_a) ? '>' : ' ',
-                       s_demo_item_names[idx_a]);
-        (void)snprintf(row2, sizeof(row2), "%c%s",
-                       ((uint8_t)s_demo_cursor == idx_b) ? '>' : ' ',
-                       s_demo_item_names[idx_b]);
-
-        OLED_DrawRow(1U, row1, 0U);
-        OLED_DrawRow(2U, row2, 0U);
-
-        if (s_ui_toast != NULL)
-        {
-            OLED_DrawRow(3U, s_ui_toast, 0U);
-        }
-        else if ((s_demo.state == DEMO_TO_CENTER) || (s_demo.state == DEMO_CENTER_SETTLE))
-        {
-            OLED_DrawRow(3U, "移至中心.. K4停", 0U);
-        }
-        else if (s_demo.state == DEMO_RAMP_OUT)
-        {
-            OLED_DrawRow(3U, "平滑复位原点中.", 0U);
-        }
-        else if (s_demo.state != DEMO_IDLE)
-        {
-            OLED_DrawRow(3U, "绘制中.. K4停止", 0U);
-        }
-        else if ((cur_lim_x != 0U) && (s_x_homed_ok == 0U))
-        {
-            OLED_DrawRow(3U, "X限位触发!先右退", 0U);
-        }
-        else if ((cur_lim_y != 0U) && (s_y_homed_ok == 0U))
-        {
-            OLED_DrawRow(3U, "Y限位触发!先下退", 0U);
-        }
-        else
-        {
-            OLED_DrawRow(3U, "K2/5选择 K4启停", 0U);
-        }
-    }
-
-    OLED_Refresh();
-}
-
-/* ======================== 菜单 2~3 单按事件分发 ======================== */
-
-static void Handle_Key2_UpOrFront(void)
-{
-    if (s_cur_menu == UI_MENU_HOME)
-    {
-        if (Homing_IsBusy() != 0U)
-        {
-            UI_SetToast("运行中!先按K4停");
-            return;
-        }
-        if (s_homing_state == HOMING_DONE)
-        {
-            s_homing_state = HOMING_IDLE;
-        }
-        if (s_home_cursor == 0U)
-        {
-            s_home_cursor  = HOME_ITEM_COUNT - 1U;
-            s_home_top_idx = HOME_ITEM_COUNT - 2U;
-        }
-        else
-        {
-            s_home_cursor--;
-        }
-        s_ui_dirty = 1U;
-    }
-    else if (s_cur_menu == UI_MENU_DEMO)
-    {
-        if (s_demo.state != DEMO_IDLE)
-        {
-            UI_SetToast("运行中!先按K4停");
-            return;
-        }
-        if (s_demo_cursor == (DemoShape_t)0)
-        {
-            s_demo_cursor  = (DemoShape_t)((uint8_t)DEMO_SHAPE_COUNT - 1U);
-            s_demo_top_idx = (uint8_t)DEMO_SHAPE_COUNT - 2U;
-        }
-        else
-        {
-            s_demo_cursor = (DemoShape_t)((uint8_t)s_demo_cursor - 1U);
-        }
-        s_ui_dirty = 1U;
-    }
-}
-
-static void Handle_Key5_DownOrBack(void)
-{
-    if (s_cur_menu == UI_MENU_HOME)
-    {
-        if (Homing_IsBusy() != 0U)
-        {
-            UI_SetToast("运行中!先按K4停");
-            return;
-        }
-        if (s_homing_state == HOMING_DONE)
-        {
-            s_homing_state = HOMING_IDLE;
-        }
-        uint8_t next = s_home_cursor + 1U;
-        if (next >= HOME_ITEM_COUNT)
-        {
-            s_home_cursor  = 0U;
-            s_home_top_idx = 0U;
-        }
-        else
-        {
-            s_home_cursor = next;
-        }
-        s_ui_dirty = 1U;
-    }
-    else if (s_cur_menu == UI_MENU_DEMO)
-    {
-        if (s_demo.state != DEMO_IDLE)
-        {
-            UI_SetToast("运行中!先按K4停");
-            return;
-        }
-        uint8_t next = (uint8_t)s_demo_cursor + 1U;
-        if (next >= (uint8_t)DEMO_SHAPE_COUNT)
-        {
-            s_demo_cursor  = (DemoShape_t)0;
-            s_demo_top_idx = 0U;
-        }
-        else
-        {
-            s_demo_cursor = (DemoShape_t)next;
-        }
-        s_ui_dirty = 1U;
-    }
 }
 
 static void Home_StartMode(uint8_t mode_idx)
@@ -1807,9 +1452,6 @@ static void Home_StartMode(uint8_t mode_idx)
     s_coord_hold_dir       = COORD_HOLD_NONE;
     s_rem_hold_dir         = COORD_HOLD_NONE;
     s_is_boot_homing       = 0U;
-    s_cur_menu             = UI_MENU_HOME;
-    s_home_cursor          = mode_idx;
-    s_home_top_idx         = (mode_idx > 1U) ? 1U : 0U;
     s_homing_backoff_tries = 0U;
 
     if ((s_motors[MOTOR_1].state.enabled == 0U) || (s_motors[MOTOR_2].state.enabled == 0U))
@@ -1822,20 +1464,15 @@ static void Home_StartMode(uint8_t mode_idx)
     {
         /* 1.X左限位校准 或 3.XY双轴连校：若已压住 X 开关则自动先右退释放再 8RPM 慢触精校 */
         s_homing_is_xy_seq = (mode_idx == 2U) ? 1U : 0U;
-        s_ui_toast         = NULL;
-        s_ui_dirty         = 1U;
 
         if (s_limit_x_triggered != 0U)
         {
             s_homing_state   = HOMING_X_BACKOFF_START;
             s_homing_wait_ms = HAL_GetTick() + 20U;
-            UI_UpdateDisplay();
         }
         else
         {
             s_homing_state = HOMING_X_FAST;
-            UI_UpdateDisplay();
-
             (void)Emm42_MotorSetVelocity(MOTOR_1, 0U, HOMING_RPM, HOMING_ACC);
             (void)Emm42_MotorSetVelocity(MOTOR_2, 0U, HOMING_RPM, HOMING_ACC);
             s_motors[MOTOR_1].state.running = 1U;
@@ -1845,20 +1482,15 @@ static void Home_StartMode(uint8_t mode_idx)
     else /* mode_idx == 1U：2.Y前限位校准 */
     {
         s_homing_is_xy_seq = 0U;
-        s_ui_toast         = NULL;
-        s_ui_dirty         = 1U;
 
         if (s_limit_y_triggered != 0U)
         {
             s_homing_state   = HOMING_Y_BACKOFF_START;
             s_homing_wait_ms = HAL_GetTick() + 20U;
-            UI_UpdateDisplay();
         }
         else
         {
             s_homing_state = HOMING_Y_FAST;
-            UI_UpdateDisplay();
-
             (void)Emm42_MotorSetVelocity(MOTOR_1, 1U, HOMING_RPM, HOMING_ACC);
             (void)Emm42_MotorSetVelocity(MOTOR_2, 0U, HOMING_RPM, HOMING_ACC);
             s_motors[MOTOR_1].state.running = 1U;
@@ -1866,37 +1498,6 @@ static void Home_StartMode(uint8_t mode_idx)
         }
     }
     s_esp_telem_urgent = 1U;
-}
-
-static void Handle_Key4_LeftOrConfirm(void)
-{
-    if (s_cur_menu == UI_MENU_HOME)
-    {
-        if (Homing_IsBusy() != 0U)
-        {
-            s_is_boot_homing = 0U;
-            s_homing_state   = HOMING_IDLE;
-            Emm42_EmergencyStopAll();
-            s_reanchor_after_estop_ms = HAL_GetTick() + ESTOP_REANCHOR_DELAY_MS;
-            s_ui_toast = NULL;
-            s_ui_dirty = 1U;
-            s_esp_telem_urgent = 1U;
-            return;
-        }
-
-        Home_StartMode(s_home_cursor);
-    }
-    else if (s_cur_menu == UI_MENU_DEMO)
-    {
-        if ((s_demo.state != DEMO_IDLE) && (s_demo.state != DEMO_RAMP_OUT))
-        {
-            CoreXY_DemoStop();
-        }
-        else if (s_demo.state == DEMO_IDLE)
-        {
-            CoreXY_DemoStart(s_demo_cursor);
-        }
-    }
 }
 
 /* ======================== 对外控制接口实现 ======================== */
@@ -2009,9 +1610,6 @@ void Emm42_Init(void)
 
     /* 配置上电自动执行一次 XY 双轴精校（等待驱动器完全就绪后自动触发，期间随时可按 K4/K1 中止） */
     uint32_t boot_now      = HAL_GetTick();
-    s_cur_menu             = UI_MENU_HOME;
-    s_home_cursor          = 2U;
-    s_home_top_idx         = 1U;
     s_is_boot_homing       = 1U;
     s_homing_is_xy_seq     = 1U;
     s_homing_backoff_tries = 0U;
@@ -2020,11 +1618,8 @@ void Emm42_Init(void)
     s_boot_force_start_ms  = boot_now + 1400U;
     s_boot_last_probe_ms   = boot_now;
     s_boot_online_mask     = 0U;
-
-    /* 初始化 0.96寸 I2C OLED 并显示上电校准准备状态 */
-    OLED_Init();
-    s_ui_dirty = 1U;
-    UI_UpdateDisplay();
+    s_last_elec_poll_ms    = boot_now;
+    s_elec_poll_slot       = 0U;
 
     __HAL_TIM_CLEAR_FLAG(&htim6, TIM_FLAG_UPDATE);
     HAL_TIM_Base_Start_IT(&htim6);
@@ -2032,7 +1627,6 @@ void Emm42_Init(void)
 
 static void CoreXY_FinishXYZeroOrigin(void)
 {
-    /* 双轴二段慢触精校停在左上角：将两电机磁编码器硬件零点与软件正交坐标同步锚定为 (0.0, 0.0)，完成后默认返回菜单1 */
     uint8_t was_boot = s_is_boot_homing;
 
     s_cur_x_mm = 0.0f;
@@ -2045,7 +1639,6 @@ static void CoreXY_FinishXYZeroOrigin(void)
     s_origin_valid       = 1U;
     s_is_boot_homing     = 0U;
     s_homing_state       = HOMING_IDLE;
-    s_cur_menu           = UI_MENU_COORD;
     s_coord_wait_release = 1U;
     UI_SetToast((was_boot != 0U) ? "自动校准完!已置0" : "校准完成!已置00");
 }
@@ -2522,7 +2115,6 @@ static void CoordHold_Update(uint32_t now)
     s_hold_last_dx_mm     = 0.0f;
     s_hold_last_dy_mm     = 0.0f;
     s_hold_last_step_tick = HAL_GetTick();
-    s_ui_toast            = NULL;
     s_ui_dirty            = 1U;
     s_esp_telem_urgent    = 1U;
 }
@@ -2771,7 +2363,6 @@ HAL_StatusTypeDef CoreXY_StartGotoMM(float target_x_mm, float target_y_mm, uint1
     }
     s_coord_hold_dir      = COORD_HOLD_NONE;
     s_rem_hold_dir        = COORD_HOLD_NONE;
-    s_cur_menu            = UI_MENU_COORD;
     CoreXY_EnsureEnabledAndAnchored();
 
     /* 余弦 S 曲线峰值速度为平均速度的 pi/2 ≈ 1.57 倍，据此换算平滑总时长 */
@@ -2793,7 +2384,6 @@ HAL_StatusTypeDef CoreXY_StartGotoMM(float target_x_mm, float target_y_mm, uint1
     s_goto.last_step_dt_ms = 0U;
     s_goto.last_step_tick  = HAL_GetTick();
     s_goto.active          = 1U;
-    s_ui_toast            = NULL;
     s_ui_dirty            = 1U;
     s_esp_telem_urgent    = 1U;
     return HAL_OK;
@@ -3087,7 +2677,6 @@ static void EspLink_HandleCommand(char *raw_line, uint32_t now)
                 s_rem_hold_ux = parsed_ux;
                 s_rem_hold_uy = parsed_uy;
             }
-            s_cur_menu           = UI_MENU_COORD;
             s_rem_hold_dir       = d;
             s_rem_hold_expire_ms = now + REM_HOLD_WATCHDOG_MS;
         }
@@ -3268,8 +2857,6 @@ static void EspLink_HandleCommand(char *raw_line, uint32_t now)
                         s_demo_cursor = (DemoShape_t)idx;
                     }
                 }
-                s_cur_menu = UI_MENU_DEMO;
-                s_ui_dirty = 1U;
                 CoreXY_DemoStart(s_demo_cursor);
             }
         }
@@ -3284,33 +2871,18 @@ static void EspLink_HandleCommand(char *raw_line, uint32_t now)
             if (idx >= 0 && idx < (int)DEMO_SHAPE_COUNT)
             {
                 s_demo_cursor = (DemoShape_t)idx;
-                s_ui_dirty    = 1U;
             }
         }
         return;
     }
 
-    if (strncmp(upper, "MENU=", 5) == 0)
+    if (strncmp(upper, "CLR_STALL", 9) == 0)
     {
-        if ((s_demo.state == DEMO_IDLE) && (Homing_IsBusy() == 0U) &&
-            (s_coord_hold_dir == COORD_HOLD_NONE) && (s_goto.active == 0U))
+        for (uint8_t i = 0U; i < (uint8_t)MOTOR_COUNT; i++)
         {
-            const char *val = upper + 5;
-            if (strcmp(val, "NEXT") == 0)
-            {
-                s_cur_menu = (UiMenu_t)(((uint8_t)s_cur_menu + 1U) % (uint8_t)UI_MENU_COUNT);
-            }
-            else
-            {
-                int m = atoi(val);
-                if (m >= 0 && m < (int)UI_MENU_COUNT)
-                {
-                    s_cur_menu = (UiMenu_t)m;
-                }
-            }
-            s_coord_wait_release = 1U;
-            s_ui_toast           = NULL;
-            s_ui_dirty           = 1U;
+            (void)Emm42_MotorClearStall((MotorId_t)i);
+            s_motors[i].state.stall_flag      = 0U;
+            s_motors[i].state.stall_prot_flag = 0U;
         }
         return;
     }
@@ -3502,10 +3074,33 @@ static void EspLink_SendTelemetry(uint32_t now)
 
     const char *zs_str = (s_z_hold_dir == Z_HOLD_UP) ? "UP" : ((s_z_hold_dir == Z_HOLD_DOWN) ? "DN" : "IDLE");
 
-    char body[224];
+    uint16_t mv_cv[MOTOR_COUNT];
+    uint16_t mi_ma[MOTOR_COUNT];
+    uint8_t  mf_flg[MOTOR_COUNT];
+    for (uint8_t i = 0U; i < (uint8_t)MOTOR_COUNT; i++)
+    {
+        uint8_t on_now = ((s_motors[i].state.online != 0U) &&
+                          ((now - s_motors[i].last_rx_ok_ms) <= 2200U)) ? 1U : 0U;
+        if (on_now != 0U)
+        {
+            mv_cv[i]  = (uint16_t)((s_motors[i].state.vbus_mv + 5U) / 10U); /* 0.01V 精度，如 2405 = 24.05V */
+            mi_ma[i]  = s_motors[i].state.cpha_ma;                          /* mA 实时相电流 */
+            uint8_t f = (s_motors[i].state.status_flags & 0x0FU) | 0x10U;   /* bit4=在线 */
+            if (s_motors[i].state.enabled != 0U) f |= 0x01U;
+            mf_flg[i] = f;
+        }
+        else
+        {
+            mv_cv[i]  = 0U;
+            mi_ma[i]  = 0U;
+            mf_flg[i] = 0U;
+        }
+    }
+
+    char body[264];
     int blen = snprintf(
         body, sizeof(body),
-        "CXY,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,LX=%u,LY=%u,MENU=%u,STATE=%s,SHAPE=%u,KEY=%02X,LASTK=%u,KSEQ=%lu,ZT=%s,ZS=%s",
+        "CXY,X=%s,Y=%s,VX=%s,VY=%s,SPD=%s,RPM=%u,EN=%u,ORG=%u,XH=%u,YH=%u,LX=%u,LY=%u,STATE=%s,SHAPE=%u,KEY=%02X,LASTK=%u,KSEQ=%lu,ZT=%s,ZS=%s,V=%u:%u:%u,I=%u:%u:%u,F=%02X:%02X:%02X",
         sx, sy, svx, svy, sspd,
         (unsigned)s_rt_rpm,
         (unsigned)locked,
@@ -3514,14 +3109,16 @@ static void EspLink_SendTelemetry(uint32_t now)
         (unsigned)s_y_homed_ok,
         (unsigned)s_limit_x_triggered,
         (unsigned)s_limit_y_triggered,
-        (unsigned)s_cur_menu,
         EspLink_GetStateCode(),
         (unsigned)s_demo_cursor,
         (unsigned)key_mask,
         (unsigned)s_last_hw_key,
-        (unsigned long)s_hw_key_seq,
+        (unsigned long)(s_hw_key_seq % 1000UL),
         szt,
-        zs_str
+        zs_str,
+        (unsigned)mv_cv[0], (unsigned)mv_cv[1], (unsigned)mv_cv[2],
+        (unsigned)mi_ma[0], (unsigned)mi_ma[1], (unsigned)mi_ma[2],
+        (unsigned)mf_flg[0], (unsigned)mf_flg[1], (unsigned)mf_flg[2]
     );
 
     if ((blen > 0) && ((size_t)blen < sizeof(body)))
@@ -3824,7 +3421,6 @@ void Emm42_Process(void)
             }
             s_is_boot_homing     = 0U;
             s_homing_state       = HOMING_IDLE;
-            s_cur_menu           = UI_MENU_COORD;
             s_coord_wait_release = 1U;
             UI_SetToast("X校准完!X已置0");
         }
@@ -3842,7 +3438,6 @@ void Emm42_Process(void)
             }
             s_is_boot_homing     = 0U;
             s_homing_state       = HOMING_IDLE;
-            s_cur_menu           = UI_MENU_COORD;
             s_coord_wait_release = 1U;
             UI_SetToast("Y校准完!Y已置0");
         }
@@ -4019,70 +3614,114 @@ void Emm42_Process(void)
         s_esp_telem_urgent = 1U;
     }
 
-    /* 5. KEY3 (PB1)：切换菜单（1/3 -> 2/3 -> 3/3 -> 1/3，运动未停止时禁止切页） */
+    /* 5. 实体按键事件处理（已移除 OLED 菜单页，K2/4/5/6 直接驱动四向坐标移动；校准/演示期间按 K4 可立即中止） */
     if (s_ev_key3 != 0U)
     {
         s_ev_key3             = 0U;
         s_user_touched_enable = 1U;
-        if ((s_demo.state != DEMO_IDLE) || (s_goto.active != 0U) ||
-            (Homing_IsBusy() != 0U) || (s_coord_hold_dir != COORD_HOLD_NONE))
-        {
-            UI_SetToast("先停止再切菜单!");
-        }
-        else
-        {
-            if (s_homing_state == HOMING_DONE)
-            {
-                s_homing_state = HOMING_IDLE;
-            }
-            s_cur_menu           = (UiMenu_t)(((uint8_t)s_cur_menu + 1U) % (uint8_t)UI_MENU_COUNT);
-            s_coord_wait_release = 1U;
-            s_ui_toast           = NULL;
-            s_ui_dirty           = 1U;
-            s_esp_telem_urgent   = 1U;
-        }
+        s_esp_telem_urgent    = 1U;
     }
 
-    /* 6. 菜单 1 (1/3坐标) 执行长按即动/松手即停；菜单 2/3 按单次按键事件分发 */
-    if (s_cur_menu == UI_MENU_COORD)
+    if (Homing_IsBusy() != 0U)
     {
-        CoordHold_Update(now);
+        if (s_ev_key4 != 0U)
+        {
+            s_ev_key4                 = 0U;
+            s_is_boot_homing          = 0U;
+            s_homing_state            = HOMING_IDLE;
+            Emm42_EmergencyStopAll();
+            s_reanchor_after_estop_ms = now + ESTOP_REANCHOR_DELAY_MS;
+            s_coord_wait_release      = 1U;
+            s_esp_telem_urgent        = 1U;
+        }
+        s_ev_key2 = 0U;
+        s_ev_key5 = 0U;
+        s_ev_key6 = 0U;
+    }
+    else if (s_demo.state != DEMO_IDLE)
+    {
+        if (s_ev_key4 != 0U)
+        {
+            s_ev_key4            = 0U;
+            s_coord_wait_release = 1U;
+            if (s_demo.state != DEMO_RAMP_OUT)
+            {
+                CoreXY_DemoStop();
+            }
+        }
+        s_ev_key2 = 0U;
+        s_ev_key5 = 0U;
+        s_ev_key6 = 0U;
     }
     else
     {
-        if (s_ev_key2 != 0U)
-        {
-            s_ev_key2             = 0U;
-            s_user_touched_enable = 1U;
-            Handle_Key2_UpOrFront();
-        }
-
-        if (s_ev_key5 != 0U)
-        {
-            s_ev_key5             = 0U;
-            s_user_touched_enable = 1U;
-            Handle_Key5_DownOrBack();
-        }
-
-        if (s_ev_key4 != 0U)
-        {
-            s_ev_key4             = 0U;
-            s_user_touched_enable = 1U;
-            Handle_Key4_LeftOrConfirm();
-        }
-
-        if (s_ev_key6 != 0U)
-        {
-            s_ev_key6             = 0U;
-            s_user_touched_enable = 1U;
-        }
+        CoordHold_Update(now);
     }
 
-    /* 7. 推进 Z 轴丝杆角度环、快捷定位 GOTO、菜单 3 50Hz 图形插补、OLED 刷新与 ESP32-B 非阻塞遥测上报 */
+    /* 6. 推进 Z 轴丝杆角度环、快捷定位 GOTO、图形演示插补 */
     ZHold_Update(now);
     Goto_Update(now);
     Demo_Update();
-    UI_UpdateDisplay();
+
+    /* 7. 非阻塞分时轮询三电机总线电压 (0x24)、实时相电流 (0x27) 与状态标志 (0x3A)
+     *    每次仅向单台电机发 1 条 3 字节查询 (0.26ms)，且在 100Hz 步进运动期间严格卡在步间空闲窗口发送，零干涉运动控制
+     */
+    if ((now - s_last_elec_poll_ms) >= 36U)
+    {
+        MotorId_t poll_id = (MotorId_t)(s_elec_poll_slot % (uint8_t)MOTOR_COUNT);
+        uint8_t   kind    = (uint8_t)((s_elec_poll_slot / (uint8_t)MOTOR_COUNT) & 0x03U);
+        uint8_t   allow   = 1U;
+
+        if ((poll_id == MOTOR_1) || (poll_id == MOTOR_2))
+        {
+            if (Homing_IsBusy() != 0U)
+            {
+                allow = 0U;
+            }
+            else if (s_coord_hold_dir != COORD_HOLD_NONE)
+            {
+                uint32_t el = now - s_hold_last_step_tick;
+                if ((el < 3U) || (el > 7U)) allow = 0U;
+            }
+            else if (s_goto.active != 0U)
+            {
+                uint32_t el = now - s_goto.last_step_tick;
+                if ((el < 4U) || (el > 15U)) allow = 0U;
+            }
+            else if (s_demo.state != DEMO_IDLE)
+            {
+                uint32_t el = now - s_demo.last_step_tick;
+                if ((el < 4U) || (el > 15U)) allow = 0U;
+            }
+        }
+        else if (poll_id == MOTOR_3)
+        {
+            if (s_z_hold_dir != Z_HOLD_NONE)
+            {
+                uint32_t el = now - s_z_last_step_tick;
+                if ((el < 3U) || (el > 7U)) allow = 0U;
+            }
+        }
+
+        if (allow != 0U)
+        {
+            s_last_elec_poll_ms = now;
+            s_elec_poll_slot    = (uint8_t)((s_elec_poll_slot + 1U) % 12U);
+            if ((kind == 0U) || (kind == 2U))
+            {
+                (void)Emm42_MotorReadPhaseCurrent(poll_id);
+            }
+            else if (kind == 1U)
+            {
+                (void)Emm42_MotorReadBusVoltage(poll_id);
+            }
+            else
+            {
+                (void)Emm42_MotorReadStatusFlags(poll_id);
+            }
+        }
+    }
+
     EspLink_SendTelemetry(now);
 }
 
@@ -4165,9 +3804,6 @@ void CoreXY_DemoStart(DemoShape_t shape)
             s_demo.last_step_dt_ms    = 0U;
             s_demo.ramp_elapsed_ms    = 0U;
             s_demo.state              = DEMO_TO_CENTER;
-            s_ui_toast                = NULL;
-            s_ui_dirty                = 1U;
-            UI_UpdateDisplay();
             s_demo.last_step_tick     = HAL_GetTick();
             return;
         }
@@ -4188,12 +3824,7 @@ void CoreXY_DemoStart(DemoShape_t shape)
     s_demo.last_step_dt_ms = 0U;
     s_demo.ramp_elapsed_ms = 0U;
     s_demo.state           = DEMO_RAMP_IN;
-    s_ui_toast                    = NULL;
-    s_ui_dirty                    = 1U;
-
-    /* 启动前先刷新一次 OLED 显示“绘制中.. K4停止”，随后流式运动期间零 I2C 占用 */
-    UI_UpdateDisplay();
-    s_demo.last_step_tick = HAL_GetTick();
+    s_demo.last_step_tick  = HAL_GetTick();
 }
 
 void CoreXY_DemoStop(void)
@@ -4201,9 +3832,6 @@ void CoreXY_DemoStop(void)
     if ((s_demo.state == DEMO_TO_CENTER) || (s_demo.state == DEMO_CENTER_SETTLE))
     {
         s_demo.state = DEMO_IDLE;
-        s_ui_toast   = NULL;
-        s_ui_dirty   = 1U;
-        UI_UpdateDisplay();
     }
     else if ((s_demo.state == DEMO_RAMP_IN) || (s_demo.state == DEMO_CRUISE))
     {
@@ -4212,9 +3840,6 @@ void CoreXY_DemoStop(void)
         s_demo.stop_dy_turns   = s_demo.cur_dy_turns;
         s_demo.ramp_elapsed_ms = 0U;
         s_demo.state           = DEMO_RAMP_OUT;
-        s_ui_toast             = NULL;
-        s_ui_dirty             = 1U;
-        UI_UpdateDisplay();
         s_demo.last_step_tick  = HAL_GetTick();
     }
 }
@@ -4745,6 +4370,28 @@ HAL_StatusTypeDef Emm42_MotorToggleRun(MotorId_t id)
     {
         return Emm42_MotorStart(id);
     }
+}
+
+HAL_StatusTypeDef Emm42_MotorReadBusVoltage(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT)
+    {
+        return HAL_ERROR;
+    }
+
+    uint8_t cmd[3] = { s_motors[id].state.addr, CMD_READ_VBUS, MOTOR_CHECKSUM_FIXED };
+    return Motor_SendRaw(&s_motors[id], cmd, sizeof(cmd));
+}
+
+HAL_StatusTypeDef Emm42_MotorReadPhaseCurrent(MotorId_t id)
+{
+    if (id >= MOTOR_COUNT)
+    {
+        return HAL_ERROR;
+    }
+
+    uint8_t cmd[3] = { s_motors[id].state.addr, CMD_READ_CPHA, MOTOR_CHECKSUM_FIXED };
+    return Motor_SendRaw(&s_motors[id], cmd, sizeof(cmd));
 }
 
 HAL_StatusTypeDef Emm42_MotorReadStatusFlags(MotorId_t id)

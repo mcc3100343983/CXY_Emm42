@@ -1,39 +1,35 @@
 /**
   ******************************************************************************
   * @file    emm42_ctrl.h
-  * @brief   张大头 X42_V1.3 双电机 CoreXY + 0.96寸 OLED 三级菜单 + 自动限位精校 + 实时坐标控制 + 多图形演示驱动
+  * @brief   张大头闭环步进三电机 (CoreXY + Z轴丝杆) + 自动限位精校 + 实时坐标与电机电压/电流遥测驱动
   ******************************************************************************
   * 完整硬件引脚与接线说明：
   *
-  * 1. 双电机串口（115200, 8N1, 地址 0x01, 校验 0x6B, En=Hold, P_Serial=UART_FUN）
-  *    - 电机 1 (USART1) : PB6 (TX -> 电机1 R/A/H), PB7 (RX -> 电机1 T/B/L), GND 共地
-  *    - 电机 2 (USART3) : PB10(TX -> 电机2 R/A/H), PB11(RX -> 电机2 T/B/L), GND 共地
+  * 1. 三路闭环电机串口（115200, 8N1, 地址 0x01, 校验 0x6B, En=Hold）
+  *    - 电机 1 (USART1) : PB6 (TX -> 电机1 RX), PB7 (RX <- 电机1 TX), GND 共地
+  *    - 电机 2 (USART3) : PB10(TX -> 电机2 RX), PB11(RX <- 电机2 TX), GND 共地
+  *    - 电机 3 (丝杆Z)  : PD1 (TX -> 电机3 RX), PD2 (RX <- 电机3 TX), GND 共地
   *
-  * 2. 0.96寸 4针 I2C OLED 屏幕（江协科技同款 SSD1306）
-  *    - OLED_SCL : PB12（内部开漏上拉，接屏幕 SCL）
-  *    - OLED_SDA : PB13（内部开漏上拉，接屏幕 SDA）
-  *    - VCC / GND: 接 3.3V 与 GND
-  *
-  * 3. 双轴限位开关（断线安全型常闭 NC 接法，单向防卡死保护）
+  * 2. 双轴限位开关（断线安全型常闭 NC 接法，单向防卡死保护）
   *    - LIMIT_X  : PC4（左限位 -X，开启内部上拉 GPIO_PULLUP）
   *      * 正常未撞到时：常闭触点导通接 GND（PC4 读到低电平 0 = 正常）
-  *      * 被撞开 或 断线未接时：内部上拉为高电平 1 = 撞左限位急停，仅禁止继续往左(-X)，允许按 KEY6 往右(+X)及上下退回
+  *      * 被撞开 或 断线未接时：内部上拉为高电平 1 = 撞左限位急停，仅禁止继续往左(-X)，允许往右(+X)及上下退回
   *    - LIMIT_Y  : PE2（前/上限位 -Y，开启内部上拉 GPIO_PULLUP）
   *      * 正常未撞到时：常闭触点导通接 GND（PE2 读到低电平 0 = 正常）
-  *      * 被撞开 或 断线未接时：内部上拉为高电平 1 = 撞前限位急停，仅禁止继续往上/前(-Y)，允许按 KEY5 往下/后(+Y)及左右退回
+  *      * 被撞开 或 断线未接时：内部上拉为高电平 1 = 撞前限位急停，仅禁止继续往上/前(-Y)，允许往下/后(+Y)及左右退回
   *
-  * 4. 六个按键与状态灯（TIM6 1ms 中断消抖轮询，另一端均接 GND）
-  *    - KEY1 (PA6) : 全局双电机 使能锁轴 / 失能松轴（任何模式下按下均可急停松轴）
-  *    - KEY3 (PB1) : 切换菜单（1/3 坐标 -> 2/3 校准 -> 3/3 演示）
-  *    - KEY2 (PA5) : 菜单1=长按往上(前)连续移动松手即停 | 菜单2/3=向上选择
-  *    - KEY5 (PA7) : 菜单1=长按往下(后)连续移动松手即停 | 菜单2/3=向下选择
-  *    - KEY4 (PB0) : 菜单1=长按往左连续移动松手即停     | 菜单2=确认/中止 | 菜单3=启停画图
-  *    - KEY6 (PC5) : 菜单1=长按往右连续移动松手即停
+  * 3. 六个按键与状态灯（TIM6 1ms 中断消抖轮询，另一端均接 GND）
+  *    - KEY1 (PA6) : 全局三电机 使能锁轴 / 失能松轴（任何模式下按下均可急停松轴）
+  *    - KEY2 (PA5) : 长按往上(-Y)连续移动松手即停
+  *    - KEY5 (PA7) : 长按往下(+Y)连续移动松手即停
+  *    - KEY4 (PB0) : 长按往左(-X)连续移动松手即停（校准/画图/定位中按下可立即中止）
+  *    - KEY6 (PC5) : 长按往右(+X)连续移动松手即停
+  *    - KEY3 (PB1) : 预留功能键（实时上报按键状态至上位机）
   *    - LED_G(PA15): 上电双闪自检；任一按键有效按下时翻转
   *
-  * 5. ESP32-B 无线遥测与反向远控串口（USART2, 115200 8N1, 双向全双工，选用 PD0-PD7 中的 PD5/PD6）
-  *    - ESP_UART_TX : PD5 (STM32 TX -> 接 ESP32-B G26 / GPIO26 RX2)
-  *    - ESP_UART_RX : PD6 (STM32 RX <- 接 ESP32-B G27 / GPIO27 TX2)
+  * 4. ESP32-B 无线遥测与反向远控串口（USART2, 115200 8N1, 双向全双工，STM32 保持 PD5/PD6 不变）
+  *    - ESP_UART_TX : PD5 (STM32 TX -> 接 ESP32-B G25 / GPIO25 RX2)
+  *    - ESP_UART_RX : PD6 (STM32 RX <- 接 ESP32-B G13 / GPIO13 TX2)
   *    - GND         : 与 ESP32-B GND 共地
   ******************************************************************************
   */
@@ -64,14 +60,6 @@ typedef enum
     EMM42_PROTO_EMM_V5 = 0,
     EMM42_PROTO_X42_V2 = 1
 } Emm42_Protocol_t;
-
-typedef enum
-{
-    UI_MENU_COORD = 0, /* 菜单 1（默认页）：实时 X/Y 毫米坐标显示 + 长按四向移动松手即停 */
-    UI_MENU_HOME  = 1, /* 菜单 2：限位开关位置校准模式（校准完成后自动跳回菜单 1） */
-    UI_MENU_DEMO  = 2, /* 菜单 3：多图形轨迹演示模式（范围不够自动移至正中间再开画） */
-    UI_MENU_COUNT = 3  /* K3 循环菜单总页数 */
-} UiMenu_t;
 
 typedef enum
 {
@@ -164,8 +152,13 @@ typedef struct
     uint8_t          pos_valid;
     uint16_t         microsteps;
     uint32_t         pulses_per_rev;
+    uint16_t         vbus_mv;
+    uint16_t         cpha_ma;
+    uint8_t          status_flags;
     uint8_t          hw_enabled_flag;
     uint8_t          in_position_flag;
+    uint8_t          stall_flag;
+    uint8_t          stall_prot_flag;
     uint8_t          last_cmd;
     uint8_t          last_status;
     uint32_t         rx_frames;
@@ -189,6 +182,8 @@ HAL_StatusTypeDef Emm42_MotorStart(MotorId_t id);
 HAL_StatusTypeDef Emm42_MotorStop(MotorId_t id);
 HAL_StatusTypeDef Emm42_MotorEmergencyStop(MotorId_t id);
 HAL_StatusTypeDef Emm42_MotorToggleRun(MotorId_t id);
+HAL_StatusTypeDef Emm42_MotorReadBusVoltage(MotorId_t id);
+HAL_StatusTypeDef Emm42_MotorReadPhaseCurrent(MotorId_t id);
 HAL_StatusTypeDef Emm42_MotorReadStatusFlags(MotorId_t id);
 HAL_StatusTypeDef Emm42_MotorReadPosition(MotorId_t id);
 HAL_StatusTypeDef Emm42_MotorReadConfig(MotorId_t id);

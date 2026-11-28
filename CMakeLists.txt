@@ -46,7 +46,6 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/emm42_ctrl.c
-    Core/Src/oled_ssd1306.c
 )
 
 # Add include paths
